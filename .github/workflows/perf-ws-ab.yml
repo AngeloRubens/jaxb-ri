@@ -21,6 +21,18 @@ on:
         description: 'Candidate: sha, or branch of this fork or of eclipse-ee4j (as for the baseline)'
         required: false
         default: 'perf/primitive-leaf-properties'
+      ws_repo:
+        description: 'GitHub repository (owner/name) of the JAX-WS RI sources used for ws_baseline / ws_candidate'
+        required: false
+        default: 'eclipse-ee4j/metro-jax-ws'
+      ws_baseline:
+        description: 'Ref (sha or branch of ws_repo) whose jaxws-rt is built for the baseline; empty = jaxws-rt 4.0.5 from Maven'
+        required: false
+        default: ''
+      ws_candidate:
+        description: 'Ref (sha or branch of ws_repo) whose jaxws-rt is built for the candidate; empty = jaxws-rt 4.0.5 from Maven'
+        required: false
+        default: ''
       fixtures:
         description: 'Comma-separated fixtures'
         required: false
@@ -93,6 +105,19 @@ jobs:
           perf-bench/build-variant.sh "$BASE_SHA" baseline "$V"
           perf-bench/build-variant.sh "$CAND_SHA" candidate "$V"
 
+      - name: Build JAX-WS variants
+        if: inputs.ws_baseline != '' || inputs.ws_candidate != ''
+        working-directory: src
+        env:
+          WS_REPO: ${{ inputs.ws_repo }}
+          WS_BASELINE: ${{ inputs.ws_baseline }}
+          WS_CANDIDATE: ${{ inputs.ws_candidate }}
+        run: |
+          export JAVA_HOME=$JAVA_HOME_17_X64
+          V=$GITHUB_WORKSPACE/variants
+          if [ -n "$WS_BASELINE" ]; then perf-bench/build-jaxws.sh "$WS_REPO" "$WS_BASELINE" baseline "$V"; fi
+          if [ -n "$WS_CANDIDATE" ]; then perf-bench/build-jaxws.sh "$WS_REPO" "$WS_CANDIDATE" candidate "$V"; fi
+
       - name: Build harness
         working-directory: src/perf-bench-ws
         run: |
@@ -120,6 +145,7 @@ jobs:
             echo "baseline: $BASELINE_SHA"
             echo "candidate: $CANDIDATE_SHA"
             cat $V/*/COMMIT
+            cat $V/*/WSCOMMIT 2>/dev/null || echo "jaxws-rt: 4.0.5 from Maven (no ws_baseline / ws_candidate)"
           } | tee $OUT/environment.txt
           PROF=()
           if [ "$PROFILE" = true ]; then PROF=(-prof "jfr:dir=$OUT/jfr;configName=profile"); fi

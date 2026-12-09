@@ -76,7 +76,16 @@ public class WsBenchmark {
                 }
             }
         }
-        Package wsPkg = Class.forName("com.sun.xml.ws.api.WSService").getPackage();
+        Class<?> wsService = Class.forName("com.sun.xml.ws.api.WSService");
+        URL wsJar = wsService.getProtectionDomain().getCodeSource().getLocation();
+        System.out.println("jaxws-rt from: " + wsJar);
+        if (variant != null && !variant.isEmpty() && variants != null && !variants.isEmpty()) {
+            java.io.File custom = new java.io.File(new java.io.File(variants, variant), "jaxws-rt.jar");
+            if (custom.exists() && !new java.io.File(wsJar.getPath()).equals(custom)) {
+                throw new IllegalStateException("jaxws-rt is loaded from " + wsJar + ", not from " + custom);
+            }
+        }
+        Package wsPkg = wsService.getPackage();
         System.out.println("jaxws-rt version: " + (wsPkg == null ? null : wsPkg.getImplementationVersion()));
 
         switch (fixture) {

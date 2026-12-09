@@ -27,5 +27,15 @@ averages the deltas over rounds (results in the job summary and the `out/` artif
 
 ## Varying jaxws-rt itself
 
-The variant directory goes first on the classpath, so a `jaxws-rt.jar` placed in
-`variants/NAME/` shadows the Maven one (jaxws-rt version is printed in the trial setup).
+The workflow inputs `ws_baseline` / `ws_candidate` (a sha or branch of `ws_repo`, default
+`eclipse-ee4j/metro-jax-ws`; a fork works too, e.g. `ws_repo=AngeloRubens/metro-jax-ws`) make
+`perf-bench/build-jaxws.sh` build the `bundles/jaxws-rt` module of that ref and place the jar as
+`variants/NAME/jaxws-rt.jar`, first on the class path, so it shadows the Maven 4.0.5 one (the
+Maven jar and its dependencies stay behind it). The trial setup fails if the classes are not
+loaded from that jar. Empty input = jaxws-rt 4.0.5 from Maven.
+
+To measure a change in jaxws-rt alone, give both variants the same JAXB ref
+(`baseline=upstream/master candidate=upstream/master`) and set only `ws_candidate`
+(`ws_baseline` = the base commit of that branch, or empty for 4.0.5).
+This path has not been run yet: the first run may need a fix in `build-jaxws.sh`
+(e.g. the Maven profile or the jar name).
