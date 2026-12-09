@@ -1,0 +1,157 @@
+#
+# Fork-only workflow: JMH A/B measurement of a JAX-WS RI SOAP round trip (client and server in one
+# JVM over loopback HTTP) with two jaxb-ri builds. Rounds alternate baseline and candidate, each
+# in its own JVM, so drift of the runner affects both. Note: the JAX-WS client and server share
+# the runner's CPUs (the JVM is told 2 via ActiveProcessorCount, which does not pin threads), so
+# absolute numbers are noisy; compare only percentages inside one run.
+#
+name: Performance WS A/B
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: 'Baseline: sha, or branch/tag of this fork or of eclipse-ee4j (tried in this order: as is, origin/X, upstream/X)'
+        required: false
+        default: '1cfe1eac'
+      candidate:
+        description: 'Candidate: sha, or branch of this fork or of eclipse-ee4j (as for the baseline)'
+        required: false
+        default: 'perf/primitive-leaf-properties'
+      fixtures:
+        description: 'Comma-separated fixtures'
+        required: false
+        default: 'rows32,rows256,catalog32'
+      rounds:
+        description: 'Rounds (each runs baseline then candidate)'
+        required: false
+        default: '3'
+      forks:
+        description: 'JMH forks per configuration'
+        required: false
+        default: '2'
+      jdk:
+        description: 'JDK used to run the benchmark'
+        required: false
+        default: '25'
+
+jobs:
+  bench:
+    name: JMH WS ${{ inputs.candidate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          path: src
+
+      - name: Set up build JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: maven
+
+      - name: Set up benchmark JDK
+        id: benchjdk
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.jdk }}
+
+      - name: Build variants
+        working-directory: src
+        env:
+          BASELINE_IN: ${{ inputs.baseline }}
+          CANDIDATE_IN: ${{ inputs.candidate }}
+        run: |
+          export JAVA_HOME=$JAVA_HOME_17_X64
+          git remote add upstream https://github.com/eclipse-ee4j/jaxb-ri.git
+          git fetch -q upstream master
+          git fetch -q origin '+refs/heads/*:refs/remotes/origin/*' || true
+          resolve() {
+            for c in "$1" "origin/$1" "upstream/$1"; do
+              if sha=$(git rev-parse --verify -q "$c^{commit}"); then echo "$sha"; return 0; fi
+            done
+            echo "cannot resolve '$1' (tried as is, origin/, upstream/)" >&2
+            return 1
+          }
+          CAND_SHA=$(resolve "$CANDIDATE_IN")
+          BASE_SHA=$(resolve "$BASELINE_IN")
+          echo "BASELINE_SHA=$BASE_SHA" >> $GITHUB_ENV
+          echo "CANDIDATE_SHA=$CAND_SHA" >> $GITHUB_ENV
+          V=$GITHUB_WORKSPACE/variants
+          perf-bench/build-variant.sh "$BASE_SHA" baseline "$V"
+          perf-bench/build-variant.sh "$CAND_SHA" candidate "$V"
+
+      - name: Build harness
+        working-directory: src/perf-bench-ws
+        run: |
+          export JAVA_HOME=$JAVA_HOME_17_X64
+          mvn -B -q package dependency:build-classpath -Dmdep.outputFile=cp.txt
+
+      - name: Run JMH
+        working-directory: src/perf-bench-ws
+        shell: bash
+        env:
+          JAVA_BENCH: ${{ steps.benchjdk.outputs.path }}/bin/java
+          ROUNDS: ${{ inputs.rounds }}
+          FIXTURES: ${{ inputs.fixtures }}
+          FORKS: ${{ inputs.forks }}
+        run: |
+          V=$GITHUB_WORKSPACE/variants
+          OUT=$GITHUB_WORKSPACE/out
+          mkdir -p $OUT
+          {
+            echo "runner: $(nproc) CPUs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+            echo "memory: $(free -m | awk '/Mem/ {print $2}') MiB"
+            echo "loadavg before: $(cat /proc/loadavg)"
+            "$JAVA_BENCH" -version 2>&1
+            echo "baseline: $BASELINE_SHA"
+            echo "candidate: $CANDIDATE_SHA"
+            cat $V/*/COMMIT
+          } | tee $OUT/environment.txt
+          for r in $(seq 1 "$ROUNDS"); do
+            for NAME in baseline candidate; do
+              "$JAVA_BENCH" -cp "$V/$NAME/*:target/jaxws-bench-1.0.jar:$(cat cp.txt)" org.openjdk.jmh.Main 'ws.WsBenchmark.roundtrip' \
+                -p impl=$NAME-r$r -p "fixture=$FIXTURES" \
+                -f "$FORKS" -wi 5 -i 8 -w 1s -r 1s -prof gc -foe true \
+                -jvmArgsAppend "-XX:+UseG1GC -XX:ActiveProcessorCount=2 -Xms1g -Xmx1g -Dsun.net.httpserver.nodelay=true -Dbench.variants=$V -Dbench.variant=$NAME" \
+                -rf json -rff $OUT/results-$NAME-r$r.json | tee $OUT/jmh-$NAME-r$r.txt
+              test -s $OUT/results-$NAME-r$r.json || { echo "no result for $NAME round $r" >&2; exit 1; }
+            done
+          done
+          echo "loadavg after: $(cat /proc/loadavg)" | tee -a $OUT/environment.txt
+
+      - name: Report
+        if: always()
+        shell: bash
+        env:
+          CANDIDATE_IN: ${{ inputs.candidate }}
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/out
+          cd $GITHUB_WORKSPACE/out
+          shopt -s nullglob
+          {
+            echo "## Performance WS A/B: $CANDIDATE_IN"
+            echo '```'; cat environment.txt 2>/dev/null; echo '```'
+            files=(results-*.json)
+            if [ ${#files[@]} -gt 0 ]; then
+              python3 $GITHUB_WORKSPACE/src/perf-bench-ws/report.py "${files[@]}"
+            else
+              echo "No JMH results were produced."
+            fi
+          } > report.md
+          cat report.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-ws-ab-${{ github.run_id }}
+          path: out/
