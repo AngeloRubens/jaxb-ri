@@ -165,7 +165,7 @@ jobs:
           cd $GITHUB_WORKSPACE/out
           args=()
           while IFS= read -r f; do
-            n=$(echo "$f" | grep -o 'impl=[^/]*' | head -1); args+=("${n:-$f}=$f")
+            n=$(basename "$(dirname "$f")"); args+=("${n#ws.WsBenchmark.roundtrip-Throughput-}=$f")
           done < <(find jfr -name '*.jfr' | sort)
           if [ ${#args[@]} -gt 0 ]; then
             python3 $GITHUB_WORKSPACE/src/perf-bench-ws/jfr-report.py "$(dirname "$JAVA_BENCH")/jfr" "${args[@]}" > profile.md

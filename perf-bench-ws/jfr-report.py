@@ -58,7 +58,20 @@ def report(jfr, label, path):
         print("### %s threads: %d samples\n" % (name, n))
         if not n:
             continue
-        print("| category (inclusive) | share |\n|---|---:|")
+        leaf = Counter()
+        for f in rows:
+            for fr in f:  # innermost frame first: the first category found owns the sample
+                hit = next((c for c, pre in CATEGORIES if not c.startswith(" ") and fr.startswith(pre)), None)
+                if hit:
+                    leaf[hit] += 1
+                    break
+            else:
+                leaf["JDK / other"] += 1
+        print("| category (innermost, sums to 100%) | share |\n|---|---:|")
+        for c, k in leaf.most_common():
+            print("| %s | %.1f%% |" % (c, 100.0 * k / n))
+        print()
+        print("| category (inclusive, overlapping) | share |\n|---|---:|")
         for cat, prefixes in CATEGORIES:
             c = sum(1 for f in rows if any(fr.startswith(prefixes) for fr in f))
             print("| %s | %.1f%% |" % (cat, 100.0 * c / n))
