@@ -33,6 +33,10 @@ on:
         description: 'JMH forks per configuration'
         required: false
         default: '2'
+      profile:
+        description: 'true = also record JFR (-prof jfr) and summarise where the samples are; throughput of such a run is perturbed, use rounds=1'
+        required: false
+        default: 'false'
       jdk:
         description: 'JDK used to run the benchmark'
         required: false
@@ -103,6 +107,7 @@ jobs:
           ROUNDS: ${{ inputs.rounds }}
           FIXTURES: ${{ inputs.fixtures }}
           FORKS: ${{ inputs.forks }}
+          PROFILE: ${{ inputs.profile }}
         run: |
           V=$GITHUB_WORKSPACE/variants
           OUT=$GITHUB_WORKSPACE/out
@@ -116,11 +121,13 @@ jobs:
             echo "candidate: $CANDIDATE_SHA"
             cat $V/*/COMMIT
           } | tee $OUT/environment.txt
+          PROF=()
+          if [ "$PROFILE" = true ]; then PROF=(-prof "jfr:dir=$OUT/jfr;configName=profile"); fi
           for r in $(seq 1 "$ROUNDS"); do
             for NAME in baseline candidate; do
               "$JAVA_BENCH" -cp "$V/$NAME/*:target/jaxws-bench-1.0.jar:$(cat cp.txt)" org.openjdk.jmh.Main 'ws.WsBenchmark.roundtrip' \
                 -p impl=$NAME-r$r -p "fixture=$FIXTURES" \
-                -f "$FORKS" -wi 5 -i 8 -w 1s -r 1s -prof gc -foe true \
+                -f "$FORKS" -wi 5 -i 8 -w 1s -r 1s -prof gc "${PROF[@]}" -foe true \
                 -jvmArgsAppend "-XX:+UseG1GC -XX:ActiveProcessorCount=2 -Xms1g -Xmx1g -Dsun.net.httpserver.nodelay=true -Dbench.variants=$V -Dbench.variant=$NAME" \
                 -rf json -rff $OUT/results-$NAME-r$r.json | tee $OUT/jmh-$NAME-r$r.txt
               test -s $OUT/results-$NAME-r$r.json || { echo "no result for $NAME round $r" >&2; exit 1; }
@@ -148,6 +155,24 @@ jobs:
             fi
           } > report.md
           cat report.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Profile report
+        if: always() && inputs.profile == 'true'
+        shell: bash
+        env:
+          JAVA_BENCH: ${{ steps.benchjdk.outputs.path }}/bin/java
+        run: |
+          cd $GITHUB_WORKSPACE/out
+          args=()
+          while IFS= read -r f; do
+            n=$(echo "$f" | grep -o 'impl=[^/]*' | head -1); args+=("${n:-$f}=$f")
+          done < <(find jfr -name '*.jfr' | sort)
+          if [ ${#args[@]} -gt 0 ]; then
+            python3 $GITHUB_WORKSPACE/src/perf-bench-ws/jfr-report.py "$(dirname "$JAVA_BENCH")/jfr" "${args[@]}" > profile.md
+            cat profile.md >> $GITHUB_STEP_SUMMARY
+          else
+            echo "No JFR recordings found" | tee -a $GITHUB_STEP_SUMMARY
+          fi
 
       - name: Upload results
         if: always()
