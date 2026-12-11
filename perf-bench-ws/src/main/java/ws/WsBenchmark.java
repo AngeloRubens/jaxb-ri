@@ -18,7 +18,22 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
+import jakarta.xml.ws.BindingProvider;
+import jakarta.xml.ws.Dispatch;
+import jakarta.xml.ws.handler.Handler;
+import jakarta.xml.ws.handler.soap.SOAPHandler;
+import jakarta.xml.ws.handler.soap.SOAPMessageContext;
+import jakarta.xml.ws.soap.SOAPBinding;
+
 import javax.xml.namespace.QName;
+import javax.xml.transform.Source;
+import javax.xml.transform.stream.StreamSource;
+import java.io.StringReader;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import java.util.function.Supplier;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URL;
@@ -53,6 +68,7 @@ public class WsBenchmark {
     @Param({"rows32"})
     public String fixture;
 
+    private Supplier<Object> op;
     private Endpoint endpoint;
     private HttpServer server;
     private ExecutorService pool;
@@ -87,6 +103,11 @@ public class WsBenchmark {
         }
         Package wsPkg = wsService.getPackage();
         System.out.println("jaxws-rt version: " + (wsPkg == null ? null : wsPkg.getImplementationVersion()));
+
+        if (isFeature(fixture)) {
+            setupFeature();
+            return;
+        }
 
         switch (fixture) {
             case "rows32" -> rows = Models.fieldRows(32);
@@ -133,8 +154,148 @@ public class WsBenchmark {
         if (pool != null) pool.shutdownNow();
     }
 
+    // ---- feature fixtures: SOAP 1.2, MTOM, headers, faults, WS-Addressing, handlers, Provider/Dispatch ----
+
+    private static final String FEAT_NS = "urn:bench-feat";
+    private static final String PROV_XML = providerXml(32);
+
+    private static boolean isFeature(String f) {
+        return switch (f) {
+            case "soap12", "header32", "mtom4k", "mtom256k", "inline256k", "mtom12-256k", "fault", "wsa", "handler32", "provider" -> true;
+            default -> false;
+        };
+    }
+
+    private static String providerXml(int n) {
+        StringBuilder sb = new StringBuilder("<p:catalog xmlns:p=\"urn:bench-feat\">");
+        for (int i = 0; i < n; i++) {
+            sb.append("<p:book id=\"").append(i).append("\">XML book ").append(i).append(" - SIMDXML</p:book>");
+        }
+        return sb.append("</p:catalog>").toString();
+    }
+
+    public static class Touch implements SOAPHandler<SOAPMessageContext> {
+        @Override
+        public boolean handleMessage(SOAPMessageContext ctx) {
+            return ctx.getMessage() != null;
+        }
+
+        @Override
+        public boolean handleFault(SOAPMessageContext ctx) {
+            return true;
+        }
+
+        @Override
+        public void close(jakarta.xml.ws.handler.MessageContext ctx) {
+        }
+
+        @Override
+        public Set<QName> getHeaders() {
+            return Collections.emptySet();
+        }
+    }
+
+    private static byte[] blob(int n) {
+        byte[] b = new byte[n];
+        for (int i = 0; i < n; i++) {
+            b[i] = (byte) (i * 31 + 7);
+        }
+        return b;
+    }
+
+    private void setupFeature() throws Exception {
+        Object impl;
+        switch (fixture) {
+            case "soap12" -> impl = new FeatImpls.Soap12();
+            case "mtom4k", "mtom256k" -> impl = new FeatImpls.Mtom11();
+            case "mtom12-256k" -> impl = new FeatImpls.Mtom12();
+            case "wsa" -> impl = new FeatImpls.Wsa();
+            case "provider" -> impl = new FeatImpls.Prov();
+            default -> impl = new FeatImpls.Soap11();
+        }
+        server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        pool = Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r, "ws-bench-server");
+            t.setDaemon(true);
+            return t;
+        });
+        server.setExecutor(pool);
+        HttpContext context = server.createContext("/bench");
+        server.start();
+        String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/bench";
+        endpoint = Endpoint.create(impl);
+        if (fixture.equals("handler32")) {
+            List<Handler> chain = new java.util.ArrayList<>();
+            chain.add(new Touch());
+            endpoint.getBinding().setHandlerChain(chain);
+        }
+        endpoint.publish(context);
+
+        if (fixture.equals("provider")) {
+            QName portName = new QName(FEAT_NS, "ProvPort");
+            Service service = Service.create(new QName(FEAT_NS, "ProvService"));
+            service.addPort(portName, SOAPBinding.SOAP11HTTP_BINDING, url);
+            Dispatch<Source> dispatch = service.createDispatch(portName, Source.class, Service.Mode.PAYLOAD);
+            op = () -> dispatch.invoke(new StreamSource(new StringReader(PROV_XML)));
+            Object first = op.get();
+            if (first == null) {
+                throw new IllegalStateException("no response from the provider");
+            }
+            return;
+        }
+
+        Service service = Service.create(new URL(url + "?wsdl"), new QName(FEAT_NS, "FeatService"));
+        Feat feat = service.getPort(new QName(FEAT_NS, "FeatPort"), Feat.class);
+        BindingProvider bp = (BindingProvider) feat;
+        if (fixture.startsWith("mtom")) {
+            ((SOAPBinding) bp.getBinding()).setMTOMEnabled(true);
+        }
+        if (fixture.equals("handler32")) {
+            List<Handler> chain = new java.util.ArrayList<>();
+            chain.add(new Touch());
+            bp.getBinding().setHandlerChain(chain);
+        }
+
+        Models.Catalog cat = Models.catalog(32);
+        String expectedCat = Models.describe(cat);
+        switch (fixture) {
+            case "soap12", "wsa", "handler32" -> op = () -> feat.echoCatalog(cat);
+            case "header32" -> op = () -> feat.echoWithHeader(cat, "trace-0123456789");
+            case "mtom4k" -> {
+                byte[] b = blob(4 * 1024);
+                op = () -> feat.echoBlob(b);
+            }
+            case "mtom256k", "inline256k", "mtom12-256k" -> {
+                byte[] b = blob(256 * 1024);
+                op = () -> feat.echoBlob(b);
+            }
+            case "fault" -> op = () -> {
+                try {
+                    return feat.fail("boom");
+                } catch (BenchFault e) {
+                    return e;
+                }
+            };
+            default -> throw new IllegalArgumentException("unknown fixture " + fixture);
+        }
+
+        Object r = op.get();
+        boolean ok = switch (fixture) {
+            case "soap12", "wsa", "handler32", "header32" -> expectedCat.equals(Models.describe(r));
+            case "mtom4k" -> Arrays.equals((byte[]) r, blob(4 * 1024));
+            case "fault" -> r instanceof BenchFault f && "E42".equals(f.getFaultInfo().code);
+            default -> Arrays.equals((byte[]) r, blob(256 * 1024));
+        };
+        if (!ok) {
+            throw new IllegalStateException("round trip changed the data for " + fixture);
+        }
+    }
+
     @Benchmark
     public Object roundtrip() {
+        if (op != null) {
+            return op.get();
+        }
         return rows != null ? port.echoRows(rows) : port.echoCatalog(catalog);
     }
 }
